@@ -1,0 +1,879 @@
+--- a/src/ipa/simple/algorithms/agc.cpp
++++ b/src/ipa/simple/algorithms/agc.cpp
+@@ -5,6 +5,7 @@
+  * Exposure and gain
+  */
+ 
++#include <cstdlib>
+ #include "agc.h"
+ 
+ #include <algorithm>
+@@ -70,9 +71,9 @@
+ 	int32_t &exposure = frameContext.sensor.exposure;
+ 	double &again = frameContext.sensor.gain;
+ 
+-	double error = kExposureOptimal - exposureMSV;
+-
+-	if (std::abs(error) <= kExposureSatisfactory)
++	double error = (context.sensorInfo.model == "ov5693" ? 1.50 : kExposureOptimal) - exposureMSV;
++
++	if (std::abs(error) <= (context.sensorInfo.model == "ov5693" && error < 0 ? 0.10f : kExposureSatisfactory))
+ 		return;
+ 
+ 	/*
+@@ -189,7 +190,93 @@
+ 	}
+ 
+ 	float exposureMSV = (denom == 0 ? 0 : static_cast<float>(num) / denom);
+-	updateExposure(context, frameContext, exposureMSV);
++	if (context.sensorInfo.model == "ov5693" && denom) {
++		const float bright = float(exposureBins[4]) / denom;
++		const auto &limit = context.configuration.agc;
++
++		const bool atMax = frameContext.sensor.exposure >= limit.exposureMax &&
++				   frameContext.sensor.gain >= limit.againMax;
++
++		const float lift = atMax ? std::clamp((1.020f - exposureMSV) / 0.015f, 0.f, 1.f) : 0.f;
++
++		const float extra = 0.07f * std::clamp(1.f - 100.f * bright, 0.f, 1.f);
++		float &gamma = context.activeState.knobs.gamma;
++		gamma += 0.10f * (2.20f + 0.18f * lift + extra - gamma);
++
++		if (bright > 0.01f)
++			exposureMSV = std::clamp(1.20f + 20.f * bright, exposureMSV, exposureMSV + 0.40f);
++	}
++
++	if (context.sensorInfo.model == "ov13858" && denom) {
++		auto &k = context.activeState.knobs;
++		k.gamma = 3.f;
++		k.contrast = 1.20f;
++		k.saturation.reset();
++
++		unsigned int sum = 0, i = histogram.size();
++
++		while (i && sum < (denom + 49) / 50)
++			sum += histogram[--i];
++
++		float white = (i + 0.5f) / histogram.size();
++
++		exposureMSV = std::max(
++			exposureMSV + 0.25f,
++			2.50f + 4.f * (white - 0.49f));
++	}
++	auto &s = frameContext.sensor;
++	auto &cfg = context.configuration.agc;
++	const auto &info = context.sensorInfo;
++
++	if (info.model == "ov5693" &&
++	    !std::getenv("SURFACE_ECO") &&
++	    std::getenv("SURFACE_FRONT_EXPOSURE") &&
++	    info.minLineLength == 2688 &&
++	    info.pixelRate == 167680000 &&
++	    cfg.exposureMin <= 595 &&
++	    cfg.exposureMax >= 2070 &&
++	    cfg.againMin <= 0.0625 &&
++	    cfg.againMax >= 7.9375) {
++		auto &loop = context.activeState.frontHd;
++
++		if (denom)
++			loop.sample(frame, exposureMSV,
++				    s.exposure, s.gain);
++
++		if (loop.level >= 0) {
++			const int n = loop.level;
++
++			s.exposure = loop.lines(n);
++			s.gain = loop.gain(n) / 16.;
++
++			context.activeState.agc.exposure = s.exposure;
++			context.activeState.agc.again = s.gain;
++
++			return;
++		}
++	}
++	const double code = s.gain * 16.0 * s.exposure / 1190.0;
++
++	if (info.model == "ov5693" && std::getenv("SURFACE_FRONT_EXPOSURE") &&
++	    info.minLineLength == 2688 && info.pixelRate == 167680000 &&
++	    cfg.exposureMax >= 1190 && code >= 2.0 && code <= 126.0) {
++		const auto saved = cfg;
++		s.exposure = 1190;
++		s.gain = std::round(code) / 16.0;
++
++		cfg.exposureMax = 1190;
++		cfg.again10 = cfg.againMin;
++		cfg.againMinStep = 1.0 / 16.0;
++
++		updateExposure(context, frameContext, exposureMSV);
++
++		cfg = saved;
++		context.activeState.agc.exposure = s.exposure;
++		context.activeState.agc.again = s.gain;
++
++	} else {
++		updateExposure(context, frameContext, exposureMSV);
++	}
+ }
+ 
+ REGISTER_IPA_ALGORITHM(Agc, "Agc")
+--- a/src/ipa/simple/ipa_context.h
++++ b/src/ipa/simple/ipa_context.h
+@@ -7,6 +7,8 @@
+ 
+ #pragma once
+ 
++#include <algorithm>
++#include <cmath>
+ #include <array>
+ #include <optional>
+ #include <stdint.h>
+@@ -35,7 +37,90 @@
+ 	} black;
+ };
+ 
++struct FrontHdLoop {
++	int level = -1;
++	int direction = 0;
++	uint32_t changed = 0;
++	int count = 0;
++	double sum = 0;
++
++	static int lines(int n)
++	{
++		return n == 0 ? 595 : n <= 127 ? 1190
++			      : n <= 170       ? 1786
++					       : 2070;
++	}
++
++	static int gain(int n)
++	{
++		return n == 0 ? 1 : n <= 127 ? n
++			    : n <= 170	     ? n - 43
++					     : n - 61;
++	}
++
++	static int nearest(double target)
++	{
++		int best = 0;
++
++		for (int n = 1; n <= 188; ++n) {
++			if (std::abs(lines(n) * gain(n) - target) <
++			    std::abs(lines(best) * gain(best) - target))
++				best = n;
++		}
++
++		return best;
++	}
++
++	void sample(uint32_t frame, double light,
++		    int exposure, double again)
++	{
++		if (level < 0) {
++			level = nearest(exposure * again * 16.);
++			changed = frame;
++			return;
++		}
++
++		if (frame - changed < 6)
++			return;
++
++		sum += light;
++
++		if (++count < 3)
++			return;
++
++		const double err = 1.50 - sum / count;
++
++		count = 0;
++		sum = 0;
++
++		const int sign = err > 0 ? 1 : -1;
++		double band = sign > 0 ? 0.20 : 0.10;
++
++		if (direction == -sign)
++			band += level <= 12 ? 0.13 : 0.06;
++
++		if (std::abs(err) <= band)
++			return;
++
++		const double scale = std::clamp(
++			1.0 + 0.38 * err, 0.65, 1.25);
++
++		int next = nearest(
++			lines(level) * gain(level) * scale);
++
++		if (next == level)
++			next = std::clamp(level + sign, 0, 188);
++
++		if (next != level) {
++			direction = sign;
++			changed = frame;
++			level = next;
++		}
++	}
++};
++
+ struct IPAActiveState {
++	FrontHdLoop frontHd{};
+ 	struct {
+ 		int32_t exposure;
+ 		double again;
+--- a/src/libcamera/pipeline/simple/simple.cpp
++++ b/src/libcamera/pipeline/simple/simple.cpp
+@@ -6,6 +6,7 @@
+  * Pipeline handler for simple pipelines
+  */
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <iterator>
+ #include <list>
+@@ -645,8 +646,10 @@
+ 	 * media bus format and size supported by the sensor.
+ 	 */
+ 	for (unsigned int code : sensor_->mbusCodes()) {
+-		for (const Size &size : sensor_->sizes(code))
+-			tryPipeline(code, size);
++		for (const Size &size : sensor_->sizes(code)) {
++			if (sensor_->model() != "ov5693" || !std::getenv("SURFACE_ECO") || size == Size(1296, 972))
++				tryPipeline(code, size);
++		}
+ 	}
+ 
+ 	if (configs_.empty()) {
+@@ -1143,6 +1146,9 @@
+ 
+ 	Orientation requestedOrientation = orientation;
+ 	combinedTransform_ = sensor->computeTransform(&orientation);
++	if (sensor->model() == "ov5693" && std::getenv("SURFACE_MIRROR"))
++		combinedTransform_ ^= Transform::HFlip;
++
+ 	if (orientation != requestedOrientation)
+ 		status = Adjusted;
+ 
+--- a/src/libcamera/software_isp/debayer_cpu.cpp
++++ b/src/libcamera/software_isp/debayer_cpu.cpp
+@@ -9,8 +9,12 @@
+  * CPU based debayering class
+  */
+ 
++#include <cstring>
++#include <libyuv/scale_argb.h>
++#include <libyuv/scale_rgb.h>
+ #include "debayer_cpu.h"
+ 
++#include <cmath>
+ #include <algorithm>
+ #include <stdlib.h>
+ #include <sys/ioctl.h>
+@@ -28,6 +32,7 @@
+ #include "libcamera/internal/global_configuration.h"
+ #include "libcamera/internal/mapped_framebuffer.h"
+ 
++#include "camera.inc"
+ namespace libcamera {
+ 
+ /**
+@@ -42,6 +47,9 @@
+ 			 bool enableInputMemcpy);
+ 
+ 	void configure(unsigned int yStart, unsigned int yEnd);
++	std::unique_ptr<RearProfile> profile;
++	bool inputMemcpyEnabled() const { return enableInputMemcpy_; }
++	void finishCamr(RearProfile *p, uint8_t *out);
+ 	void process(uint32_t frame, const uint8_t *src, uint8_t *dst);
+ 
+ private:
+@@ -131,21 +139,27 @@
+ #define GAMMA(value) \
+ 	*dst++ = gammaLut_[std::clamp(value, 0, static_cast<int>(gammaLut_.size()) - 1)]
+ 
+-#define STORE_PIXEL(b_, g_, r_)                         \
+-	if constexpr (ccmEnabled) {                     \
+-		const CcmColumn &blue = blueCcm_[b_];   \
+-		const CcmColumn &green = greenCcm_[g_]; \
+-		const CcmColumn &red = redCcm_[r_];     \
+-		GAMMA(blue.b + green.b + red.b);        \
+-		GAMMA(blue.g + green.g + red.g);        \
+-		GAMMA(blue.r + green.r + red.r);        \
+-	} else {                                        \
+-		*dst++ = blue_[b_];                     \
+-		*dst++ = green_[g_];                    \
+-		*dst++ = red_[r_];                      \
+-	}                                               \
+-	if constexpr (addAlphaByte)                     \
+-		*dst++ = 255;                           \
++#define STORE_PIXEL(b_, g_, r_)                              \
++	if (flipX)                                           \
++		dst = (mirrorEnd -= (addAlphaByte ? 4 : 3)); \
++	if (rear46 && threads_[0]->profile) {                \
++		*dst++ = uint8_t(b_);                        \
++		*dst++ = uint8_t(g_);                        \
++		*dst++ = uint8_t(r_);                        \
++	} else if constexpr (ccmEnabled) {                   \
++		const CcmColumn &blue = blueCcm_[b_];        \
++		const CcmColumn &green = greenCcm_[g_];      \
++		const CcmColumn &red = redCcm_[r_];          \
++		GAMMA(blue.b + green.b + red.b);             \
++		GAMMA(blue.g + green.g + red.g);             \
++		GAMMA(blue.r + green.r + red.r);             \
++	} else {                                             \
++		*dst++ = blue_[b_];                          \
++		*dst++ = green_[g_];                         \
++		*dst++ = red_[r_];                           \
++	}                                                    \
++	if constexpr (addAlphaByte)                          \
++		*dst++ = 255;                                \
+ 	x++;
+ 
+ /*
+@@ -195,6 +209,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer8_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	DECLARE_SRC_POINTERS(uint8_t)
+ 
+ 	for (int x = 0; x < (int)window_.width;) {
+@@ -206,6 +221,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer8_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	DECLARE_SRC_POINTERS(uint8_t)
+ 
+ 	for (int x = 0; x < (int)window_.width;) {
+@@ -217,7 +233,14 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	DECLARE_SRC_POINTERS(uint16_t)
++	if constexpr (addAlphaByte && ccmEnabled) {
++		if (rear46 && threads_[0]->profile && threads_[0]->profile->fast) {
++			surface_camr::bayerRow10(dst, prev, curr, next, window_.width, flipX, true);
++			return;
++		}
++	}
+ 
+ 	for (int x = 0; x < (int)window_.width;) {
+ 		/* divide values by 4 for 10 -> 8 bpp value */
+@@ -229,7 +252,14 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	DECLARE_SRC_POINTERS(uint16_t)
++	if constexpr (addAlphaByte && ccmEnabled) {
++		if (rear46 && threads_[0]->profile && threads_[0]->profile->fast) {
++			surface_camr::bayerRow10(dst, prev, curr, next, window_.width, flipX, false);
++			return;
++		}
++	}
+ 
+ 	for (int x = 0; x < (int)window_.width;) {
+ 		/* divide values by 4 for 10 -> 8 bpp value */
+@@ -241,6 +271,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer12_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	DECLARE_SRC_POINTERS(uint16_t)
+ 
+ 	for (int x = 0; x < (int)window_.width;) {
+@@ -253,6 +284,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer12_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	DECLARE_SRC_POINTERS(uint16_t)
+ 
+ 	for (int x = 0; x < (int)window_.width;) {
+@@ -265,6 +297,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10P_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 5 / 4;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -291,6 +324,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10P_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 5 / 4;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -312,6 +346,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10P_GBGB_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 5 / 4;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -333,6 +368,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer10P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 5 / 4;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -354,6 +390,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer12P_BGBG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 3 / 2;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -372,6 +409,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer12P_GRGR_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 3 / 2;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -390,6 +428,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer12P_GBGB_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 3 / 2;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -408,6 +447,7 @@
+ template<bool addAlphaByte, bool ccmEnabled>
+ void DebayerCpu::debayer12P_RGRG_BGR888(uint8_t *dst, const uint8_t *src[])
+ {
++	auto *mirrorEnd = dst + size_t(window_.width) * (addAlphaByte ? 4 : 3);
+ 	const int widthInBytes = window_.width * 3 / 2;
+ 	const uint8_t *prev = src[0];
+ 	const uint8_t *curr = src[1];
+@@ -646,6 +686,12 @@
+ 	if (getInputConfig(inputCfg.pixelFormat, inputConfig_) != 0)
+ 		return -EINVAL;
+ 
++	// Use the four physical cores for the rear streams including Full HD.
++	if (rear46 && ccmEnabled && inputCfg.size.width >= 1200 && threads_.size() == kDefaultThreads) {
++		const bool copy = threads_[0]->inputMemcpyEnabled();
++		for (unsigned i = threads_.size(); i < 4; i++)
++			threads_.push_back(std::make_unique<DebayerCpuThread>(this, i, copy));
++	}
+ 	if (stats_->configure(inputCfg, threads_.size()) != 0)
+ 		return -EINVAL;
+ 
+@@ -703,11 +749,64 @@
+ 	window_.width = outputCfg.size.width;
+ 	window_.height = outputCfg.size.height;
+ 
++	frontHdPixels.clear();
++
++	if (frontHd &&
++	    inputCfg.size == Size(2592, 1944) &&
++	    outputCfg.size == Size(1920, 1080)) {
++		DebayerOutputConfig fmt{};
++
++		if (getOutputConfig(outputCfg.pixelFormat, fmt) != 0 ||
++		    (fmt.bpp != 24 && fmt.bpp != 32))
++			return -EINVAL;
++
++		window_ = Rectangle(16, 252, 2560, 1440);
++
++		frontHdStride = 2560u * (fmt.bpp / 8);
++
++		frontHdPixels.resize(
++			size_t(frontHdStride) * 1440);
++
++		LOG(Debayer, Info)
++			<< "CAMF HD 2560x1440 -> 1920x1080";
++	}
++
+ 	/*
+ 	 * Set the stats window to the whole processed window. Its coordinates are
+ 	 * relative to the debayered area since debayering passes only the part of
+ 	 * data to be processed to the stats; see SwStatsCpu::setWindow.
+ 	 */
++
++	if (rear46) {
++		if (getOutputConfig(outputCfg.pixelFormat, outputConfig_))
++			return -EINVAL;
++
++		const float g[] = {
++			1.600, 1.420, 1.274, 1.218,
++			1.509, 1.273, 1.104, 1.040,
++			1.477, 1.238, 1.058, 1.000
++		};
++
++		rearCols.resize(3 * window_.width);
++
++		for (unsigned x = 0; x < window_.width; x++) {
++			const float dx = 640.f * (x + .5f) / window_.width - 320.f;
++			for (int j = 0; j < 3; j++)
++				rearCols[3 * x + j] = surface_camr::horizontal(g + 4 * j, dx);
++		}
++	}
++	threads_[0]->profile.reset();
++	if (rear46 && ccmEnabled_ && window_.width >= 256 && window_.height >= 192 &&
++	    !(window_.width % 2) && !(window_.height % 2) &&
++	    (outputConfig_.bpp == 24 || outputConfig_.bpp == 32) &&
++	    outputConfig_.stride >= window_.width * (outputConfig_.bpp / 8) &&
++	    __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
++	    __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vbmi") && __builtin_cpu_supports("avx512vbmi2")) {
++		auto p = std::make_unique<RearProfile>();
++		p->configure(window_.width, window_.height, outputConfig_.bpp / 8, outputConfig_.stride,
++			     swapRedBlueGains_, rearCols.data());
++		threads_[0]->profile = std::move(p);
++	}
+ 	stats_->setWindow(Rectangle(window_.size()));
+ 
+ 	unsigned int yStart = 0;
+@@ -837,6 +936,26 @@
+  * \param[in] src The source buffer
+  * \param[in] dst The destination buffer
+  */
++void DebayerCpuThread::finishCamr(RearProfile *p, uint8_t *out)
++{
++	if (p->fast) {
++		// Keep heavy colour calculations balanced even if a core is busy
++		// with the video encoder, compositor or an unrelated foreground task.
++		for (;;) {
++			constexpr int batch = 16;
++			int y = p->nextRow.fetch_add(batch, std::memory_order_relaxed);
++			if (y >= p->height)
++				break;
++			surface_camr::renderRows(*p, p->work.data(), out, y, std::min(p->height, y + batch));
++		}
++	} else {
++		surface_camr::renderRows(*p, p->work.data(), out, yStart_, yEnd_);
++	}
++	debayer_->workPendingMutex_.lock();
++	debayer_->workPending_ &= ~(1 << threadIndex_);
++	debayer_->workPendingMutex_.unlock();
++	debayer_->workPendingCv_.notify_one();
++}
+ void DebayerCpuThread::process(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+ 	Rectangle &window = debayer_->window_;
+@@ -845,13 +964,68 @@
+ 	src += (window.y + yStart_) * debayer_->inputConfig_.stride +
+ 	       window.x * debayer_->inputConfig_.bpp / 8;
+ 	/* Adjust dst for yStart_ */
+-	dst += yStart_ * debayer_->outputConfig_.stride;
+ 
+ 	if (debayer_->inputConfig_.patternSize.height == 2)
+ 		process2(frame, src, dst);
+ 	else
+ 		process4(frame, src, dst);
+ 
++	if (debayer_->rear46) {
++		auto *p = debayer_->threads_[0]->profile.get();
++		if (p && p->fast) {
++			// The input pass writes rows in the selected display orientation.
++			int first = debayer_->flipY ? p->height - yEnd_ : yStart_;
++			int last = debayer_->flipY ? p->height - yStart_ : yEnd_;
++			surface_camr::prepareRows(*p, dst, first, last);
++		}
++	}
++	if (debayer_->rear46 && !debayer_->threads_[0]->profile) {
++		const auto &out = debayer_->outputConfig_;
++		const unsigned step = out.bpp / 8;
++		const int r = debayer_->swapRedBlueGains_ ? 0 : 2;
++
++		for (unsigned row = yStart_; row < yEnd_; row++) {
++			unsigned y = debayer_->flipY ? window.height - 1 - row : row;
++
++			auto p = dst + size_t(y) * out.stride;
++
++			float dy = 360.f * y / window.height - 180.f;
++
++			float w = std::clamp(
++				(160.f - std::abs(dy)) / 80, 0.f, 2.f);
++
++			int j = std::min(1, int(w));
++			w -= j;
++
++			float mix = 46.f * (1 - 6.f * dy / 9000) / 100;
++
++			for (unsigned x = 0; x < window.width; x++, p += step) {
++				auto col = debayer_->rearCols.data() + 3 * x + j;
++
++				float k = (1 - w) * col[0] + w * col[1];
++
++				float m = std::max({ p[0], p[1], p[2] });
++				float over = k * m - 225;
++
++				if (over > 0)
++					k = std::max(1.f, (225 + 30 * over / (30 + over)) / m);
++
++				k = 1 + (k - 1) * mix;
++
++				float t = std::max(0.f, 1 - m * k / 255);
++				k *= 1 - 50.f * t * t / 100;
++
++				auto adjust = [k](float v, float gain) {
++					return uint8_t(std::clamp(
++						v * k * gain / 100 + 0.5f, 0.f, 255.f));
++				};
++
++				p[r] = adjust(p[r], 94);
++				p[1] = adjust(p[1], 97);
++				p[2 - r] = adjust(p[2 - r], 98);
++			}
++		}
++	}
+ 	debayer_->workPendingMutex_.lock();
+ 	debayer_->workPending_ &= ~(1 << threadIndex_);
+ 	debayer_->workPendingMutex_.unlock();
+@@ -860,7 +1034,15 @@
+ 
+ void DebayerCpuThread::process2(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+-	unsigned int outputStride = debayer_->outputConfig_.stride;
++	unsigned int row = yStart_;
++	auto nextLine = [&]() {
++		auto y = debayer_->flipY ? debayer_->window_.height - 1 - row : row;
++		++row;
++		return dst + size_t(y) *
++				     (debayer_->frontHdPixels.empty()
++					      ? debayer_->outputConfig_.stride
++					      : debayer_->frontHdStride);
++	};
+ 	unsigned int inputStride = debayer_->inputConfig_.stride;
+ 	Rectangle &window = debayer_->window_;
+ 	unsigned int yEnd = yEnd_;
+@@ -896,37 +1078,41 @@
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+ 		debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
+-		debayer_->debayer0(dst, linePointers);
++		debayer_->debayer0(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->debayer1(dst, linePointers);
++		debayer_->debayer1(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 	}
+ 
+ 	if (window.y == 0 && yEnd_ == window.height) {
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+ 		debayer_->stats_->processLine0(frame, yEnd, linePointers, threadIndex_);
+-		debayer_->debayer0(dst, linePointers);
++		debayer_->debayer0(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 
+ 		shiftLinePointers(linePointers, src);
+ 		/* next line may point outside of src, use prev. */
+ 		linePointers[2] = linePointers[0];
+-		debayer_->debayer1(dst, linePointers);
++		debayer_->debayer1(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 	}
+ }
+ 
+ void DebayerCpuThread::process4(uint32_t frame, const uint8_t *src, uint8_t *dst)
+ {
+-	unsigned int outputStride = debayer_->outputConfig_.stride;
++	unsigned int row = yStart_;
++	auto nextLine = [&]() {
++		auto y = debayer_->flipY ? debayer_->window_.height - 1 - row : row;
++		++row;
++		return dst + size_t(y) *
++				     (debayer_->frontHdPixels.empty()
++					      ? debayer_->outputConfig_.stride
++					      : debayer_->frontHdStride);
++	};
+ 	unsigned int inputStride = debayer_->inputConfig_.stride;
+ 
+ 	/*
+@@ -952,28 +1138,24 @@
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+ 		debayer_->stats_->processLine0(frame, y, linePointers, threadIndex_);
+-		debayer_->debayer0(dst, linePointers);
++		debayer_->debayer0(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->debayer1(dst, linePointers);
++		debayer_->debayer1(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+ 		debayer_->stats_->processLine2(frame, y, linePointers, threadIndex_);
+-		debayer_->debayer2(dst, linePointers);
++		debayer_->debayer2(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 
+ 		shiftLinePointers(linePointers, src);
+ 		memcpyNextLine(linePointers);
+-		debayer_->debayer3(dst, linePointers);
++		debayer_->debayer3(nextLine(), linePointers);
+ 		src += inputStride;
+-		dst += outputStride;
+ 	}
+ }
+ 
+@@ -1073,7 +1255,9 @@
+ 
+ 	dmaSyncBegin(dmaSyncers, input, output);
+ 
+-	updateLookupTables(params);
++	auto *camr = threads_[0]->profile.get();
++	float wb = camr ? camr->whiteBalanceStep(params, RearProfile::Clock::now()) : 1.f;
++	updateLookupTables(camr ? camr->filtered(0, params, wb) : params);
+ 
+ 	/* Copy metadata from the input buffer */
+ 	FrameMetadata &metadata = output->_d()->metadata();
+@@ -1089,6 +1273,16 @@
+ 		return;
+ 	}
+ 
++	if (camr) {
++		if (out.planes()[0].size() < camr->work.size()) {
++			metadata.status = FrameMetadata::FrameError;
++			return;
++		}
++		camr->app.load(redCcm_, greenCcm_, blueCcm_, gammaLut_);
++		updateLookupTables(camr->filtered(1, camr->second(params, swapRedBlueGains_), wb));
++		camr->favorite.load(redCcm_, greenCcm_, blueCcm_, gammaLut_);
++		camr->fast = camr->video && camr->favorite.safe && camr->app.safe;
++	}
+ 	stats_->startFrame(frame);
+ 
+ 	workPendingMutex_.lock();
+@@ -1098,7 +1292,10 @@
+ 	for (auto &thread : threads_)
+ 		thread->invokeMethod(&DebayerCpuThread::process,
+ 				     ConnectionTypeQueued, frame,
+-				     in.planes()[0].data(), out.planes()[0].data());
++				     in.planes()[0].data(),
++				     frontHdPixels.empty()
++					     ? (camr ? camr->work.data() : out.planes()[0].data())
++					     : frontHdPixels.data());
+ 
+ 	{
+ 		MutexLocker locker(workPendingMutex_);
+@@ -1107,6 +1304,42 @@
+ 		});
+ 	}
+ 
++	if (!frontHdPixels.empty()) {
++		auto plane = out.planes()[0];
++
++		auto scale = frontHdStride == 2560u * 4
++				     ? libyuv::ARGBScale
++				     : libyuv::RGBScale;
++
++		if (plane.size() <
++			    size_t(outputConfig_.stride) * 1080 ||
++		    scale(frontHdPixels.data(),
++			  frontHdStride,
++			  2560, 1440,
++			  plane.data(),
++			  outputConfig_.stride,
++			  1920, 1080,
++			  libyuv::kFilterBilinear)) {
++			LOG(Debayer, Error)
++				<< "CAMF HD scaling failed";
++
++			metadata.status = FrameMetadata::FrameError;
++		}
++	}
++
++	if (camr) {
++		camr->measure();
++		camr->nextRow.store(0, std::memory_order_relaxed);
++		workPendingMutex_.lock();
++		workPending_ = (1 << threads_.size()) - 1;
++		workPendingMutex_.unlock();
++		for (auto &thread : threads_)
++			thread->invokeMethod(&DebayerCpuThread::finishCamr, ConnectionTypeQueued, camr, out.planes()[0].data());
++		MutexLocker locker(workPendingMutex_);
++		workPendingCv_.wait(locker, [&]() LIBCAMERA_TSA_REQUIRES(workPendingMutex_) {
++			return workPending_ == 0;
++		});
++	}
+ 	metadata.planes()[0].bytesused = out.planes()[0].size();
+ 
+ 	dmaSyncers.clear();
+--- a/src/libcamera/software_isp/debayer_cpu.h
++++ b/src/libcamera/software_isp/debayer_cpu.h
+@@ -34,6 +34,13 @@
+ public:
+ 	DebayerCpu(std::unique_ptr<SwStatsCpu> stats, const CameraManager &cm);
+ 	~DebayerCpu();
++
++	bool frontHd = false;
++	unsigned frontHdStride = 0;
++	std::vector<uint8_t> frontHdPixels;
++	bool rear46 = false;
++	std::vector<float> rearCols;
++	bool flipY = false, flipX = false;
+ 
+ 	int configure(const StreamConfiguration &inputCfg,
+ 		      const std::vector<std::reference_wrapper<const StreamConfiguration>> &outputCfgs,
+--- a/src/libcamera/software_isp/software_isp.cpp
++++ b/src/libcamera/software_isp/software_isp.cpp
+@@ -5,6 +5,7 @@
+  * Simple software ISP implementation
+  */
+ 
++#include <cstdlib>
+ #include "libcamera/internal/software_isp/software_isp.h"
+ 
+ #include <memory>
+@@ -129,8 +130,15 @@
+ 	}
+ 
+ #endif
+-	if (!debayer_)
+-		debayer_ = std::make_unique<DebayerCpu>(std::move(stats), cm);
++	if (!debayer_) {
++		auto cpu = std::make_unique<DebayerCpu>(std::move(stats), cm);
++		cpu->frontHd = sensor->model() == "ov5693" && !std::getenv("SURFACE_ECO");
++		cpu->rear46 = sensor->model() == "ov13858";
++		cpu->flipX = cpu->frontHd ? std::getenv("SURFACE_FRONT_MIRROR") != nullptr
++					  : cpu->rear46 && std::getenv("SURFACE_REAR_MIRROR");
++		cpu->flipY = cpu->rear46 && std::getenv("SURFACE_REAR_FLIP");
++		debayer_ = std::move(cpu);
++	}
+ 
+ 	debayer_->inputBufferReady.connect(this, &SoftwareIsp::inputReady);
+ 	debayer_->outputBufferReady.connect(this, &SoftwareIsp::outputReady);
+--- a/src/libcamera/software_isp/meson.build
++++ b/src/libcamera/software_isp/meson.build
+@@ -38,3 +38,18 @@
+         libglesv2,
+     ]
+ endif
++
++libcamera_deps += [cc.find_library('yuv', required : true)]
++
++# Only the rear kernel needs Tiger Lake SIMD. Keep the rest of libcamera
++# and the CPU feature check on the toolchain's baseline architecture.
++surface_clang = find_program('clang++')
++surface_kernel = custom_target('surface-kernel',
++    input : 'kernel.cpp',
++    depend_files : files('common.hpp', 'smooth.hpp', 'fast.inc', 'bayer.inc'),
++    output : 'surface-kernel.o',
++    command : [surface_clang, '-std=c++20', '-O3', '-ffast-math',
++               '-march=tigerlake', '-mprefer-vector-width=512', '-fvisibility=hidden',
++               '-fPIC', '-ffp-contract=fast', '-fno-math-errno', '-fno-trapping-math',
++               '-freciprocal-math', '-c', '@INPUT@', '-o', '@OUTPUT@'])
++libcamera_internal_sources += [surface_kernel, files('../../ipa/libipa/colours.cpp')]
