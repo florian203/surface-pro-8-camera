@@ -18,6 +18,19 @@ You can flip the rear image vertically and horizontally. Both flips are enabled 
 
 For bright pages with text, the rear profile preserves contrast while reducing the blue tint on the paper. In low light, it favours shadow detail. The tuning uses 90% edge correction, 80% highlight protection and 85% paper colour correction. These are internal strengths. Their effect depends on the scene. The detector uses image statistics and performs no text recognition.
 
+## Compare Original and Normal
+
+The optional [camera comparison tool](comparison/) takes two photos of the same scene and displays them side by side. **Original** on the left uses system libcamera. **Normal** on the right uses the installed profile. You can save the result as a labelled PNG without changing your desktop camera mode.
+
+After installing v1.0.0, run either command from the root of the current `main` branch. The comparison tool was added after the v1.0.0 release.
+
+```sh
+/usr/bin/python3 comparison/front_camera.py
+/usr/bin/python3 comparison/rear_camera.py
+```
+
+Keep the scene still while each mode adjusts its exposure. See the [comparison guide](comparison/README.md) for dependencies, checks and keyboard shortcuts.
+
 ## Supported configuration
 
 The profiles were developed on this setup. Version 1.0.0 checks the Surface model, CPU features and **both exact package versions** below. Other hardware and software combinations have not been verified.
@@ -115,10 +128,10 @@ Run `python3 install.py test` to build and test without installing. The tests us
 
 ## Credits and licensing
 
-- The Python installer, selector, Python tests and README use the [GNU GPL v3.0 only](LICENSE).
+- The Python installer, selector, comparison scripts, Python tests and READMEs use the [GNU GPL v3.0 only](LICENSE).
 - The C++ code, C++ tests and C++ changes to [libcamera](https://libcamera.org/) use the [GNU LGPL v2.1 or later](LICENSES/LGPL-2.1-or-later.txt). The Meson changes follow the upstream [CC0 dedication](LICENSES/CC0-1.0.txt). The build uses libcamera's `colours.cpp` by Ideas on Board Oy under [BSD-2-Clause](LICENSES/BSD-2-Clause.txt).
 - The two sensor tuning files and associated calibration values in `src/camera.inc` come from [fildunsky/linux-surface-pro8-cameras](https://github.com/fildunsky/linux-surface-pro8-cameras/tree/master/tuning). The [upstream MIT notice](LICENSES/surface-tuning.txt) is included. Thanks to the camera and linux-surface contributors.
 
 ## Disclaimer
 
-Much of the project-specific code was written with AI assistance. The profiles were tried on one Surface Pro 8. The packaged installer and image processing were tested in an isolated environment with synthetic frames. This independent project is provided without warranty. Review the changes before use.
+OpenAI Codex assisted with the camera software, comparison tool, testing and documentation. The profiles were tried on one Surface Pro 8. The packaged installer and image processing were tested in an isolated environment with synthetic frames. This independent project is provided without warranty. Review the changes before use.
