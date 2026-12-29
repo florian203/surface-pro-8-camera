@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+*.zip
+*.zip.sha256
+.venv/
+build/
+*.o
+*.so
+*.so.*
+*.sign
+*.key
+*.log
+*.png
+*.jpg
+*.mp4
+*.webm
