@@ -11,8 +11,9 @@ The rear profile adapts to a bright sheet of paper, a dim room and changes in li
 <img width="2878" height="1358" alt="Bildschirmfoto vom 2026-12-29 21-37-29" src="https://github.com/user-attachments/assets/cea0f0e8-c653-4d48-a0ce-4c9d67570275" />
 <img width="2878" height="1365" alt="Bildschirmfoto vom 2026-12-29 21-35-19" src="https://github.com/user-attachments/assets/321f6ce5-e294-4303-a6f6-a741ffecf66b" />
 <img width="2878" height="1335" alt="Bildschirmfoto vom 2026-12-29 21-54-45" src="https://github.com/user-attachments/assets/9cb25561-5c6c-4b62-a0de-06c9983cea17" />
-<img width="2878" height="1116" alt="Bildschirmfoto vom 2026-12-29 21-33-56" src="https://github.com/user-attachments/assets/1f9aacc8-07df-45e2-8bb2-5fc6bb205790" />
 <img width="2878" height="1042" alt="Bildschirmfoto vom 2026-12-29 21-32-14" src="https://github.com/user-attachments/assets/b8339700-0828-4b67-9006-9a7e0de886c8" />
+<img width="2878" height="1116" alt="Bildschirmfoto vom 2026-12-29 21-33-56" src="https://github.com/user-attachments/assets/1f9aacc8-07df-45e2-8bb2-5fc6bb205790" />
+
 
 
 ## Camera modes
